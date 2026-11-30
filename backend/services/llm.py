@@ -1,11 +1,11 @@
 """Gemini 호출 (댓글 답장, RAG 답변 공용)"""
 import os
+import time
 
 from google import genai
-from google.genai import types
+from google.genai import errors, types
 
-# 지원되는 안정적인 정식 모델명으로 변경 (환경 변수가 없을 경우 fallback)
-MODEL = os.getenv("GEMINI_MODEL", "gemini-1.5-flash")
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
 _client = None
 
 REPLY_SYSTEM = (
@@ -25,10 +25,21 @@ def client() -> genai.Client:
     return _client
 
 
-def generate(prompt: str, system: str | None = None) -> str:
+RETRY_CODES = (429, 500, 502, 503, 504)  # 일시적 오류(과부하·속도제한)는 재시도
+
+
+def generate(prompt: str, system: str | None = None, retries: int = 4) -> str:
     config = types.GenerateContentConfig(system_instruction=system) if system else None
-    resp = client().models.generate_content(model=MODEL, contents=prompt, config=config)
-    return (resp.text or "").strip()
+    for attempt in range(retries):
+        try:
+            resp = client().models.generate_content(model=MODEL, contents=prompt, config=config)
+            return (resp.text or "").strip()
+        except errors.APIError as e:
+            if e.code in RETRY_CODES and attempt < retries - 1:
+                time.sleep(2 ** attempt)  # 1초, 2초, 4초 간격으로 재시도
+                continue
+            raise
+    return ""
 
 
 def generate_reply(author: str, content: str) -> str:
