@@ -167,4 +167,6 @@ def rag_ask(req: AskRequest):
         answer, sources = rag.ask(req.question, req.top_k)
     except ValueError as e:
         raise HTTPException(400, str(e))
+    except Exception as e:  # noqa: BLE001  (Gemini 일시 장애 등)
+        raise HTTPException(502, f"Gemini 호출 실패: {e}")
     return AskResponse(answer=answer, sources=sources)
