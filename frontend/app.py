@@ -290,7 +290,7 @@ with tabs[4]:
     if st.button("질문하기") and question:
         with st.spinner("검색 및 답변 생성 중..."):
             try:
-                r = api("POST", "/rag/ask", json={"question": question, "top_k": 4})
+                r = api("POST", "/rag/ask", timeout=300, json={"question": question, "top_k": 2})
                 st.write(r["answer"])
                 with st.expander("참조한 문서 조각"):
                     for s in r["sources"]:
