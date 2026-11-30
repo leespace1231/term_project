@@ -1,35 +1,23 @@
 """Gemini 호출 (댓글 답장, RAG 답변 공용)"""
-import logging
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
 
 from google import genai
 from google.genai import errors, types
 
-logger = logging.getLogger(__name__)
-
+MODEL = os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
+OVERALL_TIMEOUT = float(os.getenv("GEMINI_TIMEOUT", "45"))  # 한 번의 답변 생성에 허용하는 최대 시간(초)
+RETRY_CODES = (429, 500, 502, 503, 504)  # 일시적 오류(과부하·속도제한)는 재시도
 _client = None
+_pool = ThreadPoolExecutor(max_workers=8)
 
 REPLY_SYSTEM = (
     "당신은 브랜드 계정의 친절한 댓글 담당자입니다. "
     "댓글 작성자에게 한국어로 1~3문장, 공손하고 간결하게 답하세요. "
     "모르는 내용은 지어내지 말고 확인 후 안내하겠다고 말하세요."
 )
-
-# 429(할당량 초과)는 재시도해도 금방 풀리지 않으므로 제외하고 일시적 서버 오류만 재시도
-TRANSIENT_CODES = (500, 502, 503)
-
-
-def _get_model() -> str:
-    return os.getenv("GEMINI_MODEL", "gemini-3.8-flash")
-
-
-def _get_timeout_ms() -> int:
-    raw = os.getenv("GEMINI_TIMEOUT_MS", "60000")
-    try:
-        return max(5_000, int(raw))
-    except ValueError:
-        return 60_000
 
 
 def client() -> genai.Client:
@@ -38,56 +26,35 @@ def client() -> genai.Client:
         key = os.getenv("GEMINI_API_KEY")
         if not key:
             raise RuntimeError("GEMINI_API_KEY가 설정되지 않았습니다 (.env 확인)")
-        _client = genai.Client(
-            api_key=key,
-            http_options=types.HttpOptions(timeout=_get_timeout_ms()),
-        )
+        _client = genai.Client(api_key=key)
     return _client
 
 
-def generate(prompt: str, system: str | None = None, retries: int = 1) -> str:
-    config = types.GenerateContentConfig(system_instruction=system) if system else None
-    model_name = _get_model()
-    max_attempts = max(1, retries)
-
-    for attempt in range(max_attempts):
+def _generate_with_retry(prompt: str, config, retries: int) -> str:
+    for attempt in range(retries):
         try:
-            resp = client().models.generate_content(
-                model=model_name,
-                contents=prompt,
-                config=config,
-            )
-            text = (resp.text or "").strip()
-            if not text:
-                logger.warning("Gemini 빈 응답 반환 (model=%s)", model_name)
-            return text
+            resp = client().models.generate_content(model=MODEL, contents=prompt, config=config)
+            return (resp.text or "").strip()
         except errors.APIError as e:
-            can_retry = (
-                getattr(e, "code", None) in TRANSIENT_CODES
-                and attempt < max_attempts - 1
-            )
-            if can_retry:
-                wait_sec = min(2 ** attempt, 2)
-                logger.warning(
-                    "Gemini 일시 오류(%s), %s초 후 재시도 (%d/%d)",
-                    getattr(e, "code", None),
-                    wait_sec,
-                    attempt + 1,
-                    max_attempts,
-                )
-                time.sleep(wait_sec)
+            if e.code in RETRY_CODES and attempt < retries - 1:
+                time.sleep(2 ** attempt)  # 1초, 2초 간격으로 재시도
                 continue
-            logger.error(
-                "Gemini APIError (model=%s, code=%s): %s",
-                model_name,
-                getattr(e, "code", None),
-                e,
-            )
             raise
+    return ""
+
+
+def generate(prompt: str, system: str | None = None, retries: int = 3) -> str:
+    """Gemini 호출. SDK 내부 재시도까지 겹쳐 오래 멈추는 일이 없도록 전체 시간 제한을 둔다."""
+    config = types.GenerateContentConfig(system_instruction=system) if system else None
+    future = _pool.submit(_generate_with_retry, prompt, config, retries)
+    try:
+        return future.result(timeout=OVERALL_TIMEOUT)
+    except FutureTimeout:
+        raise TimeoutError(
+            f"Gemini 응답이 {OVERALL_TIMEOUT:.0f}초 안에 오지 않았습니다 "
+            "(일시 장애 또는 사용량 한도일 수 있음)"
+        ) from None
 
 
 def generate_reply(author: str, content: str) -> str:
-    return generate(
-        f"작성자: {author}\n댓글: {content}\n\n위 댓글에 대한 답글을 작성하세요.",
-        REPLY_SYSTEM,
-    )
+    return generate(f"작성자: {author}\n댓글: {content}\n\n위 댓글에 대한 답글을 작성하세요.", REPLY_SYSTEM)
