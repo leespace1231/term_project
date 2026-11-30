@@ -1,6 +1,7 @@
 """RAG: 문서 업로드 -> 청킹 -> Gemini 임베딩 -> 벡터 검색 -> Gemini 답변 (langchain)"""
 import io
 import os
+import time
 
 from langchain_core.vectorstores import InMemoryVectorStore
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -10,6 +11,7 @@ from . import llm
 
 _store: InMemoryVectorStore | None = None
 _chunks = 0
+_ask_cache: dict[tuple[str, int], tuple[str, list[str]]] = {}
 
 RAG_SYSTEM = (
     "주어진 [문서 발췌]만 근거로 한국어로 답하세요. "
@@ -58,12 +60,33 @@ def status() -> dict:
 def reset() -> None:
     global _store, _chunks
     _store, _chunks = None, 0
+    _ask_cache.clear()
 
 
-def ask(question: str, top_k: int = 4) -> tuple[str, list[str]]:
+def ask(question: str, top_k: int = 2) -> tuple[str, list[str]]:
     if _chunks == 0:
         raise ValueError("업로드된 문서가 없습니다. 먼저 문서를 업로드하세요.")
+
+    cache_key = (question.strip(), top_k)
+    if cache_key in _ask_cache:
+        return _ask_cache[cache_key]
+
+    t0 = time.perf_counter()
     docs = _get_store().similarity_search(question, k=top_k)
+    t1 = time.perf_counter()
+
     context = "\n\n".join(f"[{i + 1}] {d.page_content}" for i, d in enumerate(docs))
     answer = llm.generate(f"[문서 발췌]\n{context}\n\n[질문]\n{question}", RAG_SYSTEM)
-    return answer, [f"{d.metadata.get('source', '?')}: {d.page_content[:80]}..." for d in docs]
+    t2 = time.perf_counter()
+
+    print(
+        f"[RAG] search={t1 - t0:.2f}s, llm={t2 - t1:.2f}s, total={t2 - t0:.2f}s",
+        flush=True,
+    )
+
+    result = (
+        answer,
+        [f"{d.metadata.get('source', '?')}: {d.page_content[:80]}..." for d in docs],
+    )
+    _ask_cache[cache_key] = result
+    return result
